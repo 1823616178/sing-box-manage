@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import stat
@@ -354,7 +355,7 @@ def test_save_config_serializes_real_concurrent_updates(tmp_path):
 def test_tui_mounts_with_loaded_configuration(tmp_path, monkeypatch):
     config_path = write_config(tmp_path, base_config())
     monkeypatch.setattr(tui, "get_public_ipv4", lambda: "203.0.113.1")
-    monkeypatch.setattr(tui, "get_system_memory_usage", lambda: "1 GiB")
+    monkeypatch.setattr(tui, "get_system_memory_usage", lambda: "1.0 GiB / 2.0 GiB (40%)")
     monkeypatch.setattr(tui, "get_service_memory_usage", lambda service: "10 MiB")
     monkeypatch.setattr(tui, "get_tun_link_status", lambda interface: "UP")
     monkeypatch.setattr(tui, "get_dns_tun_status", lambda interface: "是")
@@ -374,7 +375,9 @@ def test_tui_mounts_with_loaded_configuration(tmp_path, monkeypatch):
             await pilot.pause()
             table = app.query_one("#node-table", tui.DataTable)
             assert table.row_count == 2
-            assert "203.0.113.1" in str(app.query_one("#runtime-info", tui.Static).render())
+            rendered = str(app.query_one("#runtime-info", tui.Static).render())
+            assert "203.0.113.1" in rendered
+            assert "[███░░░░░]" in rendered
 
     asyncio.run(exercise())
 
@@ -625,7 +628,7 @@ def test_ip_stack_changes_pass_real_sing_box_check(tmp_path):
 def make_tui(tmp_path, monkeypatch):
     path = write_config(tmp_path, base_config())
     monkeypatch.setattr(tui, "get_public_ipv4", lambda: "203.0.113.1")
-    monkeypatch.setattr(tui, "get_system_memory_usage", lambda: "1 GiB")
+    monkeypatch.setattr(tui, "get_system_memory_usage", lambda: "1.0 GiB / 2.0 GiB (40%)")
     monkeypatch.setattr(tui, "get_service_memory_usage", lambda service: "10 MiB")
     monkeypatch.setattr(tui, "get_tun_link_status", lambda interface: "UP")
     monkeypatch.setattr(tui, "get_dns_tun_status", lambda interface: "是")
@@ -971,16 +974,504 @@ def test_describe_outbound_node_and_health_on_new_config():
 
 def test_holo_stage_3d_renders_all_modes():
     stage = tui.HoloStage3D()
-    for _ in range(3):
+    assert len(tui.HoloStage3D.MODES) == 7
+    for _ in range(len(tui.HoloStage3D.MODES)):
         text = stage.render_3d_frame()
         rendered = str(text)
         assert "节点:" in rendered
         assert "频谱:" in rendered
         stage.cycle_mode()
+    stage.cycle_mode(reverse=True)
+    stage.set_telemetry(
+        active_node="node-a",
+        active_badge="VLESS",
+        proxy_mode_label="系统代理 (mixed)",
+        ip_stack_label="IPv4+IPv6",
+        node_count=2,
+        boost=True,
+    )
+    boost_rendered = str(stage.render_3d_frame())
+    assert "HYPER" in boost_rendered
+
+
+def test_holo_stage_telemetry_can_clear_latency_and_skips_redundant_redraws(monkeypatch):
+    stage = tui.HoloStage3D()
+    redraws = []
+    monkeypatch.setattr(stage, "refresh_frame", lambda advance=True: redraws.append(advance))
+    telemetry = {
+        "active_node": "node-a",
+        "active_badge": "VLESS",
+        "proxy_mode_label": "系统代理 (mixed)",
+        "ip_stack_label": "IPv4+IPv6",
+        "node_count": 2,
+        "alert_state": "ok",
+        "boost": False,
+        "best_latency_ms": None,
+    }
+
+    stage.set_telemetry(**telemetry)
+    stage.set_telemetry(**telemetry)
+    assert redraws == [False]
+
+    stage.set_telemetry(**{**telemetry, "best_latency_ms": 42})
+    assert stage.best_latency_ms == 42
+    # 之前只有 best_latency_ms 非 None 时才写入，清空延迟后会残留旧值。
+    stage.set_telemetry(**telemetry)
+    assert stage.best_latency_ms is None
+    assert redraws == [False, False, False]
+
+
+def test_holo_stage_caches_static_geometry_per_mode():
+    stage = tui.HoloStage3D()
+    torus = stage._static_geometry_for("torus")
+    assert stage._static_geometry_for("torus") is torus
+    globe = stage._static_geometry_for("globe")
+    assert globe is not torus
+    assert set(stage._static_geometry) == {"torus", "globe"}
+
+
+def test_holo_stage_refresh_frame_without_app_does_not_raise():
+    stage = tui.HoloStage3D()
+    stage.refresh_frame()
+    assert stage.tick_count == 1
+
+
+def test_holo_stage_logs_render_failure_once(monkeypatch, caplog):
+    class MountedStage(tui.HoloStage3D):
+        @property
+        def is_mounted(self) -> bool:
+            return True
+
+    stage = MountedStage()
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("render exploded")
+
+    monkeypatch.setattr(stage, "update", explode)
+    with caplog.at_level(logging.ERROR, logger="singbox_manage.tui"):
+        stage.refresh_frame()
+        stage.refresh_frame()
+    assert [record.message for record in caplog.records] == ["3D 全息帧渲染失败"]
+    assert caplog.records[0].exc_info is not None
+    assert caplog.records[0].exc_info[0] is RuntimeError
+
+
+def test_tui_manual_boost_survives_animation_ticks(tmp_path, monkeypatch):
+    app = make_tui(tmp_path, monkeypatch)
+
+    async def exercise():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            stage = app.query_one("#holo-stage", tui.HoloStage3D)
+            assert stage.boost is False
+            await pilot.press("b")
+            await pilot.pause()
+            assert app._manual_boost is True
+            assert stage.boost is True
+            # 动效定时器每 85ms 跑一次，手动开关不能被它覆盖回 False。
+            ticks = stage.tick_count
+            await asyncio.sleep(0.3)
+            assert stage.tick_count > ticks
+            assert stage.boost is True
+            await pilot.press("b")
+            await pilot.pause()
+            assert app._manual_boost is False
+            await asyncio.sleep(0.3)
+            assert stage.boost is False
+
+            # 后台操作期间自动进入极速动效，操作结束后恢复为手动开关。
+            app._busy = True
+            app._sync_holo_telemetry()
+            assert stage.boost is True
+            app._busy = False
+            app._sync_holo_telemetry()
+            assert stage.boost is False
+
+    asyncio.run(exercise())
+
+
+def test_tui_animation_tick_is_ignored_after_shutdown(tmp_path, monkeypatch):
+    app = make_tui(tmp_path, monkeypatch)
+
+    async def exercise():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+
+    asyncio.run(exercise())
+    # 退出阶段屏幕栈已清空，迟到的定时器回调必须静默返回，而不是抛 ScreenStackError。
+    app._tick_animation()
+
+
+def test_tui_refresh_failure_clears_health_and_latencies(tmp_path, monkeypatch):
+    app = make_tui(tmp_path, monkeypatch)
+
+    async def exercise():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            stage = app.query_one("#holo-stage", tui.HoloStage3D)
+            app.node_latencies = {"node-a": 12}
+            app._latency_tested = True
+            app._sync_holo_telemetry()
+            assert stage.best_latency_ms == 12
+            assert "未定义的出站节点" in str(app.query_one("#health-info", tui.Static).render())
+
+            app.config_path.write_text("{ not json", encoding="utf-8")
+            assert app.refresh_data() is False
+            await pilot.pause()
+            assert app.node_latencies == {}
+            assert app._latency_tested is False
+            assert app.node_infos == {}
+            assert app._search_index == {}
+            assert str(app.query_one("#health-info", tui.Static).render()) == ""
+            assert stage.best_latency_ms is None
+            status = app.query_one("#status", tui.Static)
+            assert status.has_class("error")
+            assert "读取配置失败" in str(status.render())
+
+    asyncio.run(exercise())
+
+
+def test_tui_runtime_refresh_probes_run_concurrently(tmp_path, monkeypatch):
+    app = make_tui(tmp_path, monkeypatch)
+    barrier = threading.Barrier(5, timeout=3)
+
+    def probe(result):
+        def run(*args, **kwargs):
+            # 五个探针必须同时在跑，串行执行会在这里超时。
+            barrier.wait()
+            return result
+
+        return run
+
+    monkeypatch.setattr(tui, "get_public_ipv4", probe("203.0.113.1"))
+    monkeypatch.setattr(tui, "get_system_memory_usage", probe("1.0 GiB / 2.0 GiB (40%)"))
+    monkeypatch.setattr(tui, "get_service_memory_usage", probe("10 MiB"))
+    monkeypatch.setattr(tui, "get_tun_link_status", probe("UP"))
+    monkeypatch.setattr(tui, "get_dns_tun_status", probe("是"))
+
+    async def exercise():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await wait_until(lambda: app._public_ip == "203.0.113.1")
+            await pilot.pause()
+            rendered = str(app.query_one("#runtime-info", tui.Static).render())
+            assert "203.0.113.1" in rendered
+            assert "[███░░░░░]" in rendered
+
+    asyncio.run(exercise())
+
+
+def test_tui_ping_only_probes_nodes_with_endpoints(tmp_path, monkeypatch):
+    app = make_tui(tmp_path, monkeypatch)
+    config = store.load_config(app.config_path)
+    config["outbounds"].extend(
+        [
+            {"type": "direct", "tag": "node-a", "server": "1.2.3.4", "server_port": 1080},
+            {"type": "direct", "tag": "node-b"},
+        ]
+    )
+    write_config(tmp_path, config)
+    probed = []
+
+    def fake_measure(endpoints, timeout=2.0):
+        probed.append(list(endpoints))
+        return {tag: 42 for tag, _host, _port in endpoints}
+
+    monkeypatch.setattr(tui, "measure_nodes_latency", fake_measure)
+
+    async def exercise():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            app.action_ping_nodes()
+            assert app._pinging is True
+            await wait_until(lambda: not app._pinging)
+            await pilot.pause()
+            assert probed == [[("node-a", "1.2.3.4", 1080)]]
+            assert app.node_latencies == {"node-a": 42}
+            table = app.query_one("#node-table", tui.DataTable)
+            # 没有端点的内置出站显示“无端点”，而不是误报超时。
+            unprobeable = str(table.get_row_at(1)[4])
+            assert "无端点" in unprobeable
+            assert "超时" not in unprobeable
+            assert "42ms" in str(table.get_row_at(0)[4])
+
+    asyncio.run(exercise())
+
+
+def test_tui_ping_without_any_endpoint_reports_error(tmp_path, monkeypatch):
+    app = make_tui(tmp_path, monkeypatch)
+    config = store.load_config(app.config_path)
+    config["outbounds"].extend([{"type": "direct", "tag": "node-a"}, {"type": "direct", "tag": "node-b"}])
+    write_config(tmp_path, config)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("不应发起探测")
+
+    monkeypatch.setattr(tui, "measure_nodes_latency", unexpected)
+
+    async def exercise():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            app.action_ping_nodes()
+            await pilot.pause()
+            assert app._pinging is False
+            status = app.query_one("#status", tui.Static)
+            assert status.has_class("error")
+            assert "没有带服务器端点" in str(status.render())
+
+    asyncio.run(exercise())
+
+
+def test_tui_ping_failure_restores_pinging_flag(tmp_path, monkeypatch):
+    app = make_tui(tmp_path, monkeypatch)
+    config = store.load_config(app.config_path)
+    config["outbounds"].extend([{"type": "direct", "tag": "node-a", "server": "1.2.3.4", "server_port": 1080}])
+    write_config(tmp_path, config)
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("probe backend exploded")
+
+    monkeypatch.setattr(tui, "measure_nodes_latency", explode)
+
+    async def exercise():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            app.action_ping_nodes()
+            assert app._pinging is True
+            await wait_until(lambda: not app._pinging)
+            await pilot.pause()
+            status = app.query_one("#status", tui.Static)
+            assert status.has_class("error")
+            assert "节点测速失败" in str(status.render())
+            assert "probe backend exploded" in str(status.render())
+            # 失败后必须还能再次发起测速。
+            app.action_ping_nodes()
+            assert app._pinging is True
+            await wait_until(lambda: not app._pinging)
+
+    asyncio.run(exercise())
+
+
+def test_tui_node_filter_matches_sni_and_detour(tmp_path, monkeypatch):
+    app = make_tui(tmp_path, monkeypatch)
+    config = store.load_config(app.config_path)
+    config["outbounds"].extend(
+        [
+            {
+                "type": "vless",
+                "tag": "node-a",
+                "server": "1.2.3.4",
+                "server_port": 443,
+                "tls": {"enabled": True, "server_name": "sni.example.com"},
+                "detour": "warp",
+            },
+            {"type": "direct", "tag": "node-b", "server": "5.6.7.8", "server_port": 80},
+        ]
+    )
+    write_config(tmp_path, config)
+
+    async def exercise():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            assert app.visible_nodes == ["node-a", "node-b"]
+            # 关键字不能跨越 tag 与其它字段的边界。
+            assert not app._matches_filter("node-a", "a vless")
+            assert app._matches_filter("node-a", "vless")
+            await pilot.click("#node-filter")
+            await pilot.press("s", "n", "i")
+            await pilot.pause()
+            assert app.visible_nodes == ["node-a"]
+            app.query_one("#node-filter", tui.Input).value = ""
+            await pilot.pause()
+            assert app.visible_nodes == ["node-a", "node-b"]
+            await pilot.press("w", "a", "r", "p")
+            await pilot.pause()
+            assert app.visible_nodes == ["node-a"]
+
+    asyncio.run(exercise())
+
+
+def test_cleanup_backups_keeps_newest_by_name_even_with_stale_mtime(tmp_path):
+    config_path = write_config(tmp_path, base_config())
+    names = [f"config.json.bak-20240101-00000{index}-000000" for index in range(4)]
+    for name in names:
+        (tmp_path / name).write_text("{}", encoding="utf-8")
+    # mtime 故意倒序：按 mtime 排序会留下最老的备份。
+    for index, name in enumerate(names):
+        os.utime(tmp_path / name, (1_700_000_000 - index, 1_700_000_000 - index))
+
+    removed = store.cleanup_backups(config_path, keep=2)
+    assert set(removed) == {tmp_path / names[0], tmp_path / names[1]}
+    assert sorted(path.name for path in tmp_path.glob("config.json.bak-*")) == names[2:]
+
+
+def test_cleanup_backups_ignores_concurrently_removed_files(tmp_path, monkeypatch):
+    config_path = write_config(tmp_path, base_config())
+    for index in range(3):
+        (tmp_path / f"config.json.bak-20240101-00000{index}-000000").write_text("{}", encoding="utf-8")
+
+    def vanished(self, *args, **kwargs):
+        raise FileNotFoundError(self)
+
+    monkeypatch.setattr(Path, "unlink", vanished)
+    assert store.cleanup_backups(config_path, keep=1) == []
+
+
+def test_node_info_probeable_and_detour_badge():
+    config = {
+        "outbounds": [
+            {"type": "vless", "tag": "a", "server": "example.com", "server_port": 443, "detour": "warp"},
+            {"type": "direct", "tag": "b"},
+            {"type": "direct", "tag": "c", "server": "example.com"},
+            {"type": "direct", "tag": "d", "server": "example.com", "server_port": 70000},
+        ]
+    }
+    index = store.index_outbounds(config)
+    node_a = store.describe_outbound_node(config, "a", index)
+    assert node_a.probeable is True
+    assert "via:warp" in node_a.badge
+    assert store.describe_outbound_node(config, "b", index).probeable is False
+    assert store.describe_outbound_node(config, "c", index).probeable is False
+    assert store.describe_outbound_node(config, "d", index).probeable is False
+    assert store.describe_outbound_node(config, "missing", index).probeable is False
+
+
+def test_describe_outbound_node_with_shared_index_matches_default_path():
+    config = {
+        "outbounds": [
+            {"type": "selector", "tag": "proxy", "outbounds": ["a", "b"]},
+            {"type": "tuic", "tag": "a", "server": "a.example.com", "server_port": 443},
+            {"type": "vless", "tag": "b", "server": "b.example.com", "server_port": 8443, "detour": "warp"},
+        ]
+    }
+    index = store.index_outbounds(config)
+    for tag in ("a", "b", "proxy", "missing"):
+        assert store.describe_outbound_node(config, tag, index) == store.describe_outbound_node(config, tag)
+
+
+def test_format_latency_badge_marks_unprobeable_nodes():
+    assert runtime.format_latency_badge(None, tested=True, probeable=False) == "— 无端点"
+    assert runtime.format_latency_badge(12, tested=False, probeable=False) == "— 待测速"
+    assert runtime.format_latency_badge(None) == "🔴 超时  ____"
+    assert "12ms" in runtime.format_latency_badge(12)
+
+
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        ("3: sing-tun: <NO-CARRIER,BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9000 qdisc fq_codel state UP", "UP"),
+        ("3: sing-tun: <NO-CARRIER,BROADCAST,MULTICAST,LOWER_UP> mtu 9000 qdisc noqueue state DOWN", "DOWN"),
+        ("3: sing-tun: <BROADCAST,MULTICAST> mtu 1500 qdisc noop state UP mode DEFAULT", "DOWN"),
+    ],
+)
+def test_get_tun_link_status_requires_exact_up_flag(monkeypatch, line, expected):
+    monkeypatch.setattr(runtime, "run_output", lambda *args, **kwargs: line)
+    assert runtime.get_tun_link_status("sing-tun") == expected
+
+
+def test_get_tun_link_status_without_output_is_down(monkeypatch):
+    monkeypatch.setattr(runtime, "run_output", lambda *args, **kwargs: None)
+    assert runtime.get_tun_link_status("sing-tun") == "DOWN"
+
+
+def test_get_dns_tun_status_requires_catch_all_domain_and_server(monkeypatch):
+    def status(output):
+        monkeypatch.setattr(runtime, "run_output", lambda *args, **kwargs: output)
+        return runtime.get_dns_tun_status("sing-tun")
+
+    assert (
+        status("Link 5 (sing-tun):\n    Current Scopes: DNS\n   DNS Servers: 172.19.0.2\n    DNS Domain: ~.\n") == "是"
+    )
+    assert (
+        status("Link 5 (sing-tun):\n    Current Scopes: DNS\n   DNS Servers: 172.19.0.2\n    DNS Domain: lan\n") == "否"
+    )
+    assert status("Link 5 (sing-tun):\n    Current Scopes: none\n    DNS Domain: ~.\n") == "否"
+    assert status("Link 2 (eth0):\n   DNS Servers: 192.168.1.1\n    DNS Domain: ~.\n") == "否"
+    assert status(None) == "未知"
+
+
+def test_run_parallel_runs_tasks_concurrently_and_collects_by_key():
+    barrier = threading.Barrier(3, timeout=3)
+
+    def task(value):
+        def run():
+            # 三个任务必须同时在跑，串行执行会在这里超时。
+            barrier.wait()
+            return value
+
+        return run
+
+    results = runtime.run_parallel({"a": task(1), "b": task(2), "c": task(3)})
+    assert results == {"a": 1, "b": 2, "c": 3}
+    assert runtime.run_parallel({}) == {}
+
+
+def test_run_parallel_propagates_task_exceptions():
+    def explode():
+        raise RuntimeError("probe failed")
+
+    with pytest.raises(RuntimeError, match="probe failed"):
+        runtime.run_parallel({"ok": lambda: 1, "bad": explode})
+
+
+def test_measure_nodes_latency_without_endpoints():
+    assert runtime.measure_nodes_latency([]) == {}
+
+
+def test_tun_settings_changed_detects_dns_strategy_change():
+    old = base_config()
+    new = base_config()
+    new["dns"]["strategy"] = "ipv4_only"
+    assert network.tun_settings_changed(old, new, "tun-in") is True
+    assert network.tun_settings_changed(None, new, "tun-in") is True
+
+
+def test_cli_rejects_doctor_with_ping(tmp_path, capsys):
+    path = write_config(tmp_path, base_config())
+    with pytest.raises(SystemExit) as error:
+        cli.parse_args(["--config", str(path), "--doctor", "--ping"])
+    assert error.value.code == 2
+    assert "not allowed with argument" in capsys.readouterr().err
+
+
+def test_cli_rejects_disable_ipv6_with_doctor(tmp_path, capsys):
+    path = write_config(tmp_path, base_config())
+    assert cli.main(["--config", str(path), "--disable-ipv6", "--doctor"]) == 1
+    assert "--disable-ipv6" in capsys.readouterr().err
+
+
+def test_cli_ping_skips_nodes_without_endpoint(tmp_path, monkeypatch, capsys):
+    config = base_config()
+    config["outbounds"].extend(
+        [
+            {"type": "vless", "tag": "node-a", "server": "1.2.3.4", "server_port": 443},
+            {"type": "direct", "tag": "node-b"},
+        ]
+    )
+    path = write_config(tmp_path, config)
+    probed = []
+
+    def fake_probe(host, port, timeout=2.0):
+        probed.append((host, port))
+        return 42
+
+    monkeypatch.setattr(runtime, "probe_tcp_latency", fake_probe)
+    assert cli.main(["--config", str(path), "--ping"]) == 0
+    out = capsys.readouterr().out
+    assert probed == [("1.2.3.4", 443)]
+    assert "42ms" in out
+    assert "无端点" in out
+    assert "超时" not in out
 
 
 def test_cli_doctor_and_ping_commands(tmp_path, monkeypatch, capsys):
-    path = write_config(tmp_path, base_config())
+    cfg = base_config()
+    cfg["outbounds"].extend(
+        [
+            {"type": "direct", "tag": "node-a", "server": "1.2.3.4", "server_port": 1080},
+            {"type": "direct", "tag": "node-b", "server": "5.6.7.8", "server_port": 1080},
+        ]
+    )
+    path = write_config(tmp_path, cfg)
     assert cli.main(["--config", str(path), "--doctor"]) == 0
     monkeypatch.setattr(runtime, "probe_tcp_latency", lambda host, port, timeout=2.0: 42)
     assert cli.main(["--config", str(path), "--ping"]) == 0

@@ -4,18 +4,17 @@ import ipaddress
 import json
 from collections.abc import Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .config import (
     DEFAULT_BACKUP_KEEP,
     SaveResult,
-    cleanup_backups,
-    dump_json_atomic,
     index_inbounds,
     load_config,
-    locked_paths,
     resolve_config_path,
+    save_config,
     validate_config_structure,
     write_json_atomic,
 )
@@ -32,7 +31,16 @@ IP_STACK_LABELS = {
 }
 
 
-def list_value(value):
+@dataclass(frozen=True)
+class TunIpStack:
+    """Parsed TUN address families together with the DNS IP strategy."""
+
+    ipv4: bool
+    ipv6: bool
+    dns_strategy: str | None
+
+
+def list_value(value: Any) -> list[Any]:
     if value is None:
         return []
     if isinstance(value, list):
@@ -59,7 +67,7 @@ def is_ipv6_address(value: object) -> bool:
             raise ValueError(f"无效的 IP 地址或网段: {value}") from error
 
 
-def split_ip_values(value):
+def split_ip_values(value: Any) -> tuple[list[Any], list[Any]]:
     ipv4 = []
     ipv6 = []
     for item in list_value(value):
@@ -95,28 +103,37 @@ def get_tun_inbound(config: dict[str, Any], tun_tag: str) -> dict[str, Any]:
     raise ValueError(f"配置中未找到 tag={tun_tag} 的 TUN 入站")
 
 
+def _safe_tun_inbound(config: dict[str, Any], tun_tag: str) -> dict[str, Any] | None:
+    """Return the TUN inbound, or ``None`` when the config has none."""
+
+    try:
+        return get_tun_inbound(config, tun_tag)
+    except ValueError:
+        return None
+
+
+def _dns_strategy(config: dict[str, Any]) -> Any:
+    dns = config.get("dns")
+    return dns.get("strategy") if isinstance(dns, dict) else None
+
+
 def tun_settings_changed(
-    old_config: dict | None,
-    new_config: dict | None,
+    old_config: dict[str, Any] | None,
+    new_config: dict[str, Any] | None,
     tun_tag: str,
 ) -> bool:
     """判断两次配置之间 TUN 入站设置或 DNS IP 策略是否发生变化。
 
     TUN 设置变更（如 address、auto_route、strict_route 等）通常需要
     重启 sing-box 才能重新创建 TUN 接口并应用新的路由/重定向规则，
-    单纯的 reload 可能无法让新配置生效。
+    单纯的 reload 可能无法让新配置生效。``dns.strategy`` 决定解析出的地址族，
+    单独变化时同样需要重启才能与 TUN 地址族保持一致。
     """
     if not isinstance(old_config, dict) or not isinstance(new_config, dict):
         return True
-    try:
-        old_tun = get_tun_inbound(old_config, tun_tag)
-    except ValueError:
-        old_tun = None
-    try:
-        new_tun = get_tun_inbound(new_config, tun_tag)
-    except ValueError:
-        new_tun = None
-    return bool(old_tun != new_tun)
+    if _safe_tun_inbound(old_config, tun_tag) != _safe_tun_inbound(new_config, tun_tag):
+        return True
+    return bool(_dns_strategy(old_config) != _dns_strategy(new_config))
 
 
 def set_dns_ip_strategy(data: dict[str, Any], mode: str) -> None:
@@ -204,11 +221,11 @@ def update_tun_excluded_routes(
 
 
 def set_sing_box_ip_stack(
-    data: dict,
+    data: dict[str, Any],
     tun_tag: str,
     mode: str,
     preserved_values: dict[str, list[Any]] | None = None,
-):
+) -> dict[str, Any]:
     """Set the active IP family while preserving inactive custom values."""
 
     if mode not in ("ipv4", "ipv6", "dual"):
@@ -263,10 +280,8 @@ def save_ip_stack_config(
 
     config_path = resolve_config_path(config_path)
     state_path = ip_stack_state_path(config_path)
-    with locked_paths([config_path, state_path]):
-        data = load_config(config_path)
-        validate_config_structure(data)
-        previous_config = deepcopy(data)
+
+    def mutate(data: dict[str, Any]) -> None:
         state = load_ip_stack_state(config_path)
         previous_state = deepcopy(state)
         tun_states = state.setdefault("tun", {})
@@ -279,68 +294,69 @@ def save_ip_stack_config(
             mode,
             preserved_values=tun_state,
         )
-        validate_config_structure(data)
-
-        # Write preservation metadata first. If config validation subsequently
-        # fails, keeping extra state is harmless and avoids ever losing values.
+        # 先写保留元数据：即便后续配置校验失败，多余状态无害，且不会丢失自定义值。
         if state != previous_state:
             write_json_atomic(state, state_path)
-        if data == previous_config:
-            return SaveResult(data, None, changed=False, previous_config=previous_config)
-        backup_path, validation_message = dump_json_atomic(data, config_path, validate)
-        cleaned_backups = cleanup_backups(config_path, backup_keep)
-    return SaveResult(
-        config=data,
-        backup_path=backup_path,
-        validation_message=validation_message,
-        cleaned_backups=cleaned_backups,
-        previous_config=previous_config,
+
+    # 配置与状态文件共用同一组锁，读-改-写窗口内不会被其它实例交错。
+    return save_config(
+        config_path,
+        mutate,
+        validate=validate,
+        backup_keep=backup_keep,
+        extra_lock_paths=[state_path],
     )
 
 
-def get_sing_box_ip_stack(config: dict[str, Any] | None, tun_tag: str) -> str:
+def _resolve_tun_ip_stack(config: dict[str, Any] | None, tun_tag: str) -> TunIpStack | None:
+    """Parse TUN address families and DNS strategy, or ``None`` when unusable."""
+
     if not isinstance(config, dict):
-        return "unknown"
+        return None
     try:
         tun = get_tun_inbound(config, tun_tag)
-    except ValueError:
-        return "unknown"
-    dns = config.get("dns", {})
-    dns_strategy = dns.get("strategy") if isinstance(dns, dict) else None
-    try:
         ipv4_address, ipv6_address = split_ip_values(tun.get("address"))
     except ValueError:
-        return "unknown"
-    if dns_strategy == "ipv4_only":
-        return "ipv4" if ipv4_address and not ipv6_address else "unknown"
-    if dns_strategy == "ipv6_only":
-        return "ipv6" if ipv6_address and not ipv4_address else "unknown"
-    if ipv4_address and ipv6_address:
+        return None
+    strategy = _dns_strategy(config)
+    return TunIpStack(
+        ipv4=bool(ipv4_address),
+        ipv6=bool(ipv6_address),
+        dns_strategy=strategy if isinstance(strategy, str) else None,
+    )
+
+
+def _mode_from_stack(stack: TunIpStack) -> str:
+    if stack.dns_strategy == "ipv4_only":
+        return "ipv4" if stack.ipv4 and not stack.ipv6 else "unknown"
+    if stack.dns_strategy == "ipv6_only":
+        return "ipv6" if stack.ipv6 and not stack.ipv4 else "unknown"
+    if stack.ipv4 and stack.ipv6:
         return "dual"
-    if ipv4_address:
+    if stack.ipv4:
         return "ipv4"
-    if ipv6_address:
+    if stack.ipv6:
         return "ipv6"
     return "unknown"
+
+
+def get_sing_box_ip_stack(config: dict[str, Any] | None, tun_tag: str) -> str:
+    stack = _resolve_tun_ip_stack(config, tun_tag)
+    return "unknown" if stack is None else _mode_from_stack(stack)
 
 
 def describe_ip_stack_state(config: dict[str, Any] | None, tun_tag: str) -> str:
     """Return a user-friendly IP stack label including mismatch diagnostics."""
 
-    mode = get_sing_box_ip_stack(config, tun_tag)
-    if mode != "unknown" or not isinstance(config, dict):
-        return format_ip_stack_mode(mode)
-    try:
-        tun = get_tun_inbound(config, tun_tag)
-        ipv4_address, ipv6_address = split_ip_values(tun.get("address"))
-    except ValueError:
+    stack = _resolve_tun_ip_stack(config, tun_tag)
+    if stack is None:
         return format_ip_stack_mode("unknown")
-
-    dns = config.get("dns", {})
-    dns_strategy = dns.get("strategy") if isinstance(dns, dict) else None
-    if dns_strategy == "ipv4_only" and ipv4_address and ipv6_address:
+    mode = _mode_from_stack(stack)
+    if mode != "unknown":
+        return format_ip_stack_mode(mode)
+    if stack.ipv4 and stack.ipv6 and stack.dns_strategy == "ipv4_only":
         return "未知 (DNS仅v4/TUN双栈)"
-    if dns_strategy == "ipv6_only" and ipv4_address and ipv6_address:
+    if stack.ipv4 and stack.ipv6 and stack.dns_strategy == "ipv6_only":
         return "未知 (DNS仅v6/TUN双栈)"
     return format_ip_stack_mode("unknown")
 
@@ -424,8 +440,7 @@ def get_proxy_mode(config: dict[str, Any], mixed_tag: str, tun_tag: str) -> str:
 def get_tun_interface_name(config: dict[str, Any] | None, tun_tag: str) -> str:
     if not isinstance(config, dict):
         return "sing-tun"
-    try:
-        tun = get_tun_inbound(config, tun_tag)
-    except ValueError:
+    tun = _safe_tun_inbound(config, tun_tag)
+    if tun is None:
         return "sing-tun"
     return str(tun.get("interface_name") or "sing-tun")

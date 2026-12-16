@@ -1,5 +1,6 @@
 """Interactive node and network configuration management with 3D cyber-cockpit UI."""
 
+import logging
 import math
 import re
 import time
@@ -11,9 +12,10 @@ from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Footer, Header, Input, Static
-from textual.worker import get_current_worker
+from textual.worker import Worker, get_current_worker
 
 from .config import (
     ConfigHealthIssue,
@@ -23,6 +25,7 @@ from .config import (
     find_proxy_selector,
     format_save_note,
     index_inbounds,
+    index_outbounds,
     inspect_config_health,
     load_config,
     save_config,
@@ -48,11 +51,17 @@ from .runtime import (
     get_tun_link_status,
     measure_nodes_latency,
     reload_sing_box,
+    run_parallel,
 )
 
+logger = logging.getLogger(__name__)
+
 PUBLIC_IP_CACHE_TTL = 300.0
-SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 WAVE_GLYPHS = "▁▂▃▄▅▆▇█"
+
+Vertex = tuple[float, float, float]
+Edge = tuple[int, int, int]
+RotationTrig = tuple[float, float, float, float, float, float]
 
 # Braille sub-pixel bit mapping (2 cols x 4 rows per character cell)
 _BRAILLE_MAP = (
@@ -62,15 +71,48 @@ _BRAILLE_MAP = (
     (0x40, 0x80),
 )
 
+# Octahedron edges shared by the tesseract core and the crystal nucleus.
+_OCTAHEDRON_EDGES = (
+    (0, 2),
+    (0, 3),
+    (0, 4),
+    (0, 5),
+    (1, 2),
+    (1, 3),
+    (1, 4),
+    (1, 5),
+    (2, 4),
+    (4, 3),
+    (3, 5),
+    (5, 2),
+)
+
+
+def _rotate_point(x: float, y: float, z: float, trig: RotationTrig) -> Vertex:
+    """Rotate a point around X, then Y, then Z using precomputed trig values."""
+
+    cos_x, sin_x, cos_y, sin_y, cos_z, sin_z = trig
+    # Rotate around X
+    y, z = y * cos_x - z * sin_x, y * sin_x + z * cos_x
+    # Rotate around Y
+    x, z = x * cos_y + z * sin_y, -x * sin_y + z * cos_y
+    # Rotate around Z
+    x, y = x * cos_z - y * sin_z, x * sin_z + y * cos_z
+    return x, y, z
+
 
 class HoloStage3D(Static):
     """Real-time 3D perspective wireframe renderer using Unicode Braille sub-pixels."""
 
-    MODES = ("tesseract", "globe", "helix")
+    MODES = ("tesseract", "globe", "helix", "torus", "wave_grid", "crystal", "radar")
     MODE_NAMES = {
         "tesseract": "3D 赛博超立方",
         "globe": "3D 全球节点星环",
         "helix": "3D 量子隧道流",
+        "torus": "3D 拓扑环面流",
+        "wave_grid": "3D 赛博能量曲面",
+        "crystal": "3D 全息能量晶体",
+        "radar": "3D 节点空间雷达",
     }
 
     def __init__(self, id: str | None = None) -> None:
@@ -88,13 +130,17 @@ class HoloStage3D(Static):
         self.ip_stack_label = "—"
         self.node_count = 0
         self.best_latency_ms: int | None = None
+        self._telemetry: tuple[Any, ...] | None = None
+        self._static_geometry: dict[str, tuple[list[Vertex], list[Edge]]] = {}
+        self._render_error_logged = False
 
     @property
     def current_mode(self) -> str:
         return self.MODES[self.mode_index % len(self.MODES)]
 
-    def cycle_mode(self) -> str:
-        self.mode_index = (self.mode_index + 1) % len(self.MODES)
+    def cycle_mode(self, reverse: bool = False) -> str:
+        delta = -1 if reverse else 1
+        self.mode_index = (self.mode_index + delta) % len(self.MODES)
         self.refresh_frame(advance=False)
         return self.MODE_NAMES[self.current_mode]
 
@@ -110,36 +156,40 @@ class HoloStage3D(Static):
         boost: bool = False,
         best_latency_ms: int | None = None,
     ) -> None:
-        self.active_node = active_node or "未选择"
-        self.active_badge = active_badge or "—"
-        self.proxy_mode_label = proxy_mode_label
-        self.ip_stack_label = ip_stack_label
-        self.node_count = node_count
-        self.alert_state = alert_state
-        self.boost = boost
-        if best_latency_ms is not None:
-            self.best_latency_ms = best_latency_ms
+        telemetry = (
+            active_node or "未选择",
+            active_badge or "—",
+            proxy_mode_label,
+            ip_stack_label,
+            node_count,
+            alert_state,
+            boost,
+            best_latency_ms,
+        )
+        # 数据没变就不重绘，省掉一次整帧渲染。
+        if telemetry == self._telemetry:
+            return
+        self._telemetry = telemetry
+        self.active_node, self.active_badge = telemetry[0], telemetry[1]
+        self.proxy_mode_label = telemetry[2]
+        self.ip_stack_label = telemetry[3]
+        self.node_count = telemetry[4]
+        self.alert_state = telemetry[5]
+        self.boost = telemetry[6]
+        self.best_latency_ms = telemetry[7]
         self.refresh_frame(advance=False)
 
-    def _rotate_3d(
-        self,
-        x: float,
-        y: float,
-        z: float,
-        ax: float,
-        ay: float,
-        az: float,
-    ) -> tuple[float, float, float]:
-        # Rotate around X
-        cos_x, sin_x = math.cos(ax), math.sin(ax)
-        y, z = y * cos_x - z * sin_x, y * sin_x + z * cos_x
-        # Rotate around Y
-        cos_y, sin_y = math.cos(ay), math.sin(ay)
-        x, z = x * cos_y + z * sin_y, -x * sin_y + z * cos_y
-        # Rotate around Z
-        cos_z, sin_z = math.cos(az), math.sin(az)
-        x, y = x * cos_z - y * sin_z, x * sin_z + y * cos_z
-        return x, y, z
+    def _rotation_trig(self) -> RotationTrig:
+        """Precompute the six trig values shared by every vertex of one frame."""
+
+        return (
+            math.cos(self.angle_x),
+            math.sin(self.angle_x),
+            math.cos(self.angle_y),
+            math.sin(self.angle_y),
+            math.cos(self.angle_z),
+            math.sin(self.angle_z),
+        )
 
     def _project(
         self,
@@ -197,10 +247,26 @@ class HoloStage3D(Static):
                 y0 += sy
             step += 1
 
-    def _build_geometry(self) -> tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]:
+    def _build_geometry(self) -> tuple[list[Vertex], list[Edge]]:
         mode = self.current_mode
-        vertices: list[tuple[float, float, float]] = []
-        edges: list[tuple[int, int, int]] = []  # (i, j, layer)
+        static_vertices, static_edges = self._static_geometry_for(mode)
+        # 复制一份再追加动态部分，避免污染缓存的静态拓扑。
+        vertices = list(static_vertices)
+        edges = list(static_edges)
+        self._append_dynamic_geometry(mode, vertices, edges)
+        return vertices, edges
+
+    def _static_geometry_for(self, mode: str) -> tuple[list[Vertex], list[Edge]]:
+        cached = self._static_geometry.get(mode)
+        if cached is None:
+            cached = self._static_geometry[mode] = self._compute_static_geometry(mode)
+        return cached
+
+    def _compute_static_geometry(self, mode: str) -> tuple[list[Vertex], list[Edge]]:
+        """Build the tick-independent part of a model, computed once per mode."""
+
+        vertices: list[Vertex] = []
+        edges: list[Edge] = []  # (i, j, layer)
 
         if mode == "tesseract":
             # Outer cube (0..7)
@@ -210,35 +276,18 @@ class HoloStage3D(Static):
                         vertices.append((ix, iy, iz))
             for i in range(8):
                 for j in range(i + 1, 8):
-                    diff = (
-                        (vertices[i][0] != vertices[j][0])
-                        + (vertices[i][1] != vertices[j][1])
-                        + (vertices[i][2] != vertices[j][2])
-                    )
+                    diff = sum(1 for axis in range(3) if vertices[i][axis] != vertices[j][axis])
                     if diff == 1:
                         edges.append((i, j, 1))
-            # Inner pulsing octahedron core (8..13)
-            pulse = 0.52 + 0.12 * math.sin(self.tick_count * 0.22)
-            oct_pts = [
-                (pulse, 0.0, 0.0),
-                (-pulse, 0.0, 0.0),
-                (0.0, pulse, 0.0),
-                (0.0, -pulse, 0.0),
-                (0.0, 0.0, pulse),
-                (0.0, 0.0, -pulse),
-            ]
+            # Inner octahedron core topology (8..13) and 4D projection connecting struts
             base = len(vertices)
-            vertices.extend(oct_pts)
-            oct_edges = [
-                (0, 2), (0, 3), (0, 4), (0, 5),
-                (1, 2), (1, 3), (1, 4), (1, 5),
-                (2, 4), (4, 3), (3, 5), (5, 2),
-            ]
-            for u, v in oct_edges:
+            for u, v in _OCTAHEDRON_EDGES:
                 edges.append((base + u, base + v, 2))
+            for k in range(8):
+                edges.append((k, base + (k % 6), 1))
 
         elif mode == "globe":
-            # 3D latitude/longitude wireframe sphere + orbital satellite ring
+            # 3D latitude/longitude wireframe sphere
             ring_n = 10
             for lat in (-0.55, 0.0, 0.55):
                 r = math.sqrt(max(0.0, 1.0 - lat * lat))
@@ -248,7 +297,7 @@ class HoloStage3D(Static):
                     vertices.append((r * math.cos(theta), lat, r * math.sin(theta)))
                 for k in range(ring_n):
                     edges.append((start + k, start + (k + 1) % ring_n, 1))
-            # Two meridian rings
+            # Meridian rings
             for phi in (0.0, math.pi / 2):
                 start = len(vertices)
                 for k in range(ring_n):
@@ -262,32 +311,204 @@ class HoloStage3D(Static):
                     )
                 for k in range(ring_n):
                     edges.append((start + k, start + (k + 1) % ring_n, 1))
-            # Inclined outer orbital ring
-            orbit_n = 12
-            start = len(vertices)
-            for k in range(orbit_n):
-                theta = 2 * math.pi * k / orbit_n + self.tick_count * 0.08
-                ox = 1.32 * math.cos(theta)
-                oy = 0.38 * math.sin(theta)
-                oz = 1.32 * math.sin(theta)
-                vertices.append((ox, oy, oz))
-            for k in range(orbit_n):
-                edges.append((start + k, start + (k + 1) % orbit_n, 2))
 
-        else:  # helix
+        elif mode == "helix":
+            # Topology only: two strands plus the rungs between them
             strands = 10
             for k in range(strands):
-                t = -1.1 + 2.2 * k / (strands - 1)
-                phase = t * 2.4 + self.tick_count * 0.18
-                vertices.append((0.88 * math.cos(phase), t, 0.88 * math.sin(phase)))
-                vertices.append((-0.88 * math.cos(phase), t, -0.88 * math.sin(phase)))
                 idx = k * 2
                 edges.append((idx, idx + 1, 2))
                 if k > 0:
                     edges.append((idx - 2, idx, 1))
                     edges.append((idx - 1, idx + 1, 1))
 
+        elif mode == "torus":
+            # Topology only: both families of rings on the torus
+            u_rings = 8
+            v_pts = 10
+            for i in range(u_rings):
+                for j in range(v_pts):
+                    curr = i * v_pts + j
+                    next_v = i * v_pts + (j + 1) % v_pts
+                    next_u = ((i + 1) % u_rings) * v_pts + j
+                    edges.append((curr, next_v, 1))
+                    edges.append((curr, next_u, 2))
+
+        elif mode == "wave_grid":
+            # Topology only: grid lines plus the central energy crest
+            n = 6
+            for ix in range(n):
+                for iy in range(n):
+                    idx = ix * n + iy
+                    if ix + 1 < n:
+                        edges.append((idx, (ix + 1) * n + iy, 1))
+                    if iy + 1 < n:
+                        edges.append((idx, ix * n + (iy + 1), 1))
+            base = n * n
+            edges.append((base, base + 1, 2))
+
+        elif mode == "crystal":
+            # 3D Icosahedron shell
+            phi = (1.0 + math.sqrt(5.0)) / 2.0
+            s = 0.62
+            raw_pts = [
+                (-1.0, phi, 0.0),
+                (1.0, phi, 0.0),
+                (-1.0, -phi, 0.0),
+                (1.0, -phi, 0.0),
+                (0.0, -1.0, phi),
+                (0.0, 1.0, phi),
+                (0.0, -1.0, -phi),
+                (0.0, 1.0, -phi),
+                (phi, 0.0, -1.0),
+                (phi, 0.0, 1.0),
+                (-phi, 0.0, -1.0),
+                (-phi, 0.0, 1.0),
+            ]
+            for rx, ry, rz in raw_pts:
+                vertices.append((rx * s, ry * s, rz * s))
+            thresh_sq = (2.15 * s) ** 2
+            for i in range(12):
+                for j in range(i + 1, 12):
+                    dx = vertices[i][0] - vertices[j][0]
+                    dy = vertices[i][1] - vertices[j][1]
+                    dz = vertices[i][2] - vertices[j][2]
+                    if dx * dx + dy * dy + dz * dz <= thresh_sq:
+                        edges.append((i, j, 1))
+            # Crystalline nucleus topology
+            base = len(vertices)
+            for u, v in _OCTAHEDRON_EDGES:
+                edges.append((base + u, base + v, 2))
+
+        else:  # radar
+            # 3D spatial radar scanner: emitter, range rings and target beacons
+            base_y = -0.85
+            vertices.append((0.0, base_y, 0.0))  # index 0
+            ring_levels = [(-0.55, 0.45, 8), (-0.15, 0.82, 8), (0.42, 1.25, 8)]
+            ring_starts = []
+            for y_lvl, radius, pts in ring_levels:
+                r_start = len(vertices)
+                ring_starts.append(r_start)
+                for k in range(pts):
+                    theta = 2 * math.pi * k / pts
+                    vertices.append((radius * math.cos(theta), y_lvl, radius * math.sin(theta)))
+                for k in range(pts):
+                    edges.append((r_start + k, r_start + (k + 1) % pts, 1))
+
+            for k in (0, 2, 4, 6):
+                edges.append((0, ring_starts[0] + k, 1))
+                edges.append((ring_starts[0] + k, ring_starts[1] + k, 1))
+                edges.append((ring_starts[1] + k, ring_starts[2] + k, 1))
+
+            # Active target beacons
+            node_angles = [0.4, 1.7, 2.9, 4.2, 5.3]
+            node_radii = [0.75, 1.1, 0.65, 0.95, 1.15]
+            node_heights = [-0.3, 0.1, -0.1, 0.3, 0.0]
+            for na, nr, nh in zip(node_angles, node_radii, node_heights, strict=True):
+                nx = nr * math.cos(na)
+                ny = nh
+                nz = nr * math.sin(na)
+                n_base = len(vertices)
+                d_sz = 0.08
+                vertices.append((nx + d_sz, ny, nz))
+                vertices.append((nx - d_sz, ny, nz))
+                vertices.append((nx, ny + d_sz, nz))
+                vertices.append((nx, ny - d_sz, nz))
+                edges.append((n_base, n_base + 2, 2))
+                edges.append((n_base + 2, n_base + 1, 2))
+                edges.append((n_base + 1, n_base + 3, 2))
+                edges.append((n_base + 3, n_base, 2))
+
         return vertices, edges
+
+    def _append_dynamic_geometry(self, mode: str, vertices: list[Vertex], edges: list[Edge]) -> None:
+        """Append the tick-dependent vertices (and edges) of a model."""
+
+        if mode == "tesseract":
+            # Inner pulsing octahedron core
+            pulse = 0.52 + 0.12 * math.sin(self.tick_count * 0.22)
+            vertices.extend(
+                [
+                    (pulse, 0.0, 0.0),
+                    (-pulse, 0.0, 0.0),
+                    (0.0, pulse, 0.0),
+                    (0.0, -pulse, 0.0),
+                    (0.0, 0.0, pulse),
+                    (0.0, 0.0, -pulse),
+                ]
+            )
+
+        elif mode == "globe":
+            # Inclined outer orbital ring
+            orbit_n = 12
+            start = len(vertices)
+            for k in range(orbit_n):
+                theta = 2 * math.pi * k / orbit_n + self.tick_count * 0.08
+                vertices.append((1.32 * math.cos(theta), 0.38 * math.sin(theta), 1.32 * math.sin(theta)))
+            for k in range(orbit_n):
+                edges.append((start + k, start + (k + 1) % orbit_n, 2))
+
+        elif mode == "helix":
+            strands = 10
+            for k in range(strands):
+                t = -1.1 + 2.2 * k / (strands - 1)
+                phase = t * 2.4 + self.tick_count * 0.18
+                vertices.append((0.88 * math.cos(phase), t, 0.88 * math.sin(phase)))
+                vertices.append((-0.88 * math.cos(phase), t, -0.88 * math.sin(phase)))
+
+        elif mode == "torus":
+            u_rings = 8
+            v_pts = 10
+            r_major = 0.95
+            r_minor = 0.38
+            u_offset = self.tick_count * 0.08
+            v_offset = self.tick_count * 0.05
+            for i in range(u_rings):
+                u_angle = 2 * math.pi * i / u_rings + u_offset
+                cos_u, sin_u = math.cos(u_angle), math.sin(u_angle)
+                for j in range(v_pts):
+                    v_angle = 2 * math.pi * j / v_pts + v_offset
+                    cos_v, sin_v = math.cos(v_angle), math.sin(v_angle)
+                    x = (r_major + r_minor * cos_u) * cos_v
+                    y = (r_major + r_minor * cos_u) * sin_v
+                    z = r_minor * sin_u
+                    vertices.append((x, y, z))
+
+        elif mode == "wave_grid":
+            n = 6
+            spd = 0.36 if self.boost else 0.16
+            for ix in range(n):
+                x = -1.15 + 2.3 * ix / (n - 1)
+                for iy in range(n):
+                    y = -1.15 + 2.3 * iy / (n - 1)
+                    d = math.sqrt(x * x + y * y)
+                    z = 0.42 * math.sin(d * 3.4 - self.tick_count * spd) * math.cos(x * 1.8)
+                    vertices.append((x, y, z))
+            # Center high-energy crest
+            pulse = 0.45 + 0.12 * math.sin(self.tick_count * 0.3)
+            vertices.append((0.0, 0.0, pulse))
+            vertices.append((0.0, 0.0, -pulse))
+
+        elif mode == "crystal":
+            # Pulsing crystalline nucleus
+            core_r = 0.32 + 0.08 * math.sin(self.tick_count * 0.28)
+            vertices.extend(
+                [
+                    (core_r, 0.0, 0.0),
+                    (-core_r, 0.0, 0.0),
+                    (0.0, core_r, 0.0),
+                    (0.0, -core_r, 0.0),
+                    (0.0, 0.0, core_r),
+                    (0.0, 0.0, -core_r),
+                ]
+            )
+
+        else:  # radar
+            # Sweeping beam
+            sweep_angle = self.tick_count * (0.28 if self.boost else 0.12)
+            beam_idx = len(vertices)
+            vertices.append((1.28 * math.cos(sweep_angle), 0.42, 1.28 * math.sin(sweep_angle)))
+            edges.append((0, beam_idx, 2))
 
     def render_3d_frame(self, cols: int = 28, rows: int = 6) -> Text:
         px_w, px_h = cols * 2, rows * 4
@@ -295,9 +516,10 @@ class HoloStage3D(Static):
         zbuf = [[99.0 for _ in range(cols)] for _ in range(rows)]
 
         vertices, edges = self._build_geometry()
+        trig = self._rotation_trig()
         projected: list[tuple[int, int, float]] = []
         for vx, vy, vz in vertices:
-            rx, ry, rz = self._rotate_3d(vx, vy, vz, self.angle_x, self.angle_y, self.angle_z)
+            rx, ry, rz = _rotate_point(vx, vy, vz, trig)
             projected.append(self._project(rx, ry, rz, px_w, px_h))
 
         for u, v, layer in edges:
@@ -305,13 +527,15 @@ class HoloStage3D(Static):
             x1, y1, z1 = projected[v]
             self._draw_line(canvas, zbuf, x0, y0, z0, x1, y1, z1, layer=layer)
 
-        # Palette selection based on status and boost
+        # Palette selection based on status, proxy mode and boost
         if self.alert_state == "error":
             near_style, mid_style, far_style = "bold bright_red", "red", "dim red"
         elif self.boost:
             near_style, mid_style, far_style = "bold bright_yellow", "bold bright_cyan", "cyan"
         elif self.alert_state == "warning":
             near_style, mid_style, far_style = "bold yellow", "bright_cyan", "dim cyan"
+        elif "tun" in self.proxy_mode_label.lower():
+            near_style, mid_style, far_style = "bold bright_green", "spring_green2", "dim green"
         else:
             near_style, mid_style, far_style = "bold bright_cyan", "dodger_blue1", "dim cyan"
 
@@ -330,14 +554,16 @@ class HoloStage3D(Static):
         mode_title = self.MODE_NAMES[self.current_mode]
         speed_tag = "⚡HYPER" if self.boost else ("🚨ALERT" if self.alert_state == "error" else "🟢SYNC")
         best_ping = f"{self.best_latency_ms}ms" if self.best_latency_ms is not None else "待测速"
+        mode_count = len(self.MODES)
+        mode_idx_disp = f"[{self.mode_index + 1}/{mode_count}]"
 
         hud_lines = [
-            ("bold bright_magenta", f"❖ {mode_title} [{speed_tag}]"),
+            ("bold bright_magenta", f"❖ {mode_title} {mode_idx_disp} [{speed_tag}]"),
             ("bright_cyan", f"🚀 节点: {self.active_node} ({self.active_badge})"),
             ("cyan", f"🌐 模式: {self.proxy_mode_label} | 栈: {self.ip_stack_label}"),
             ("bright_green", f"📡 拓扑: {self.node_count} 节点 | 最快: {best_ping}"),
             ("dim cyan", f"🧭 姿态: X:{deg_x:03d}° Y:{deg_y:03d}° Z:{deg_z:03d}°"),
-            ("bright_yellow" if self.boost else "bright_blue", f"📶 频谱: {wave_str} (按 v 切换3D)"),
+            ("bright_yellow" if self.boost else "bright_blue", f"📶 频谱: {wave_str} (按 v/V 切换3D)"),
         ]
 
         for r in range(rows):
@@ -345,11 +571,26 @@ class HoloStage3D(Static):
             for c in range(cols):
                 mask = canvas[r][c]
                 if mask == 0:
-                    # Subtle starfield background dots
-                    if (r * 17 + c * 31 + self.tick_count) % 53 == 0:
-                        out.append("·", style="dim blue")
+                    if self.boost:
+                        speed_seed = (r * 19 + c * 7 + self.tick_count * 3) % 41
+                        if speed_seed == 0:
+                            out.append("━", style="bold bright_yellow")
+                        elif speed_seed in (1, 2):
+                            out.append("─", style="bright_cyan")
+                        elif speed_seed in (3, 4):
+                            out.append("·", style="dim cyan")
+                        else:
+                            out.append(" ")
                     else:
-                        out.append(" ")
+                        star_seed = (r * 13 + c * 29 + self.tick_count) % 47
+                        if star_seed == 0:
+                            out.append("✦", style="bold bright_cyan")
+                        elif star_seed == 1:
+                            out.append("·", style="dim dodger_blue1")
+                        elif star_seed == 2:
+                            out.append("▫", style="dim blue")
+                        else:
+                            out.append(" ")
                 else:
                     ch = chr(0x2800 + mask)
                     z = zbuf[r][c]
@@ -371,7 +612,16 @@ class HoloStage3D(Static):
             self.angle_y += step * 1.1
             self.angle_z += step * 0.45
             self.tick_count += 1
-        self.update(self.render_3d_frame())
+        if not self.is_mounted:
+            # 未挂载时没有活动 App，Textual 的 update() 会抛 NoActiveAppError。
+            return
+        try:
+            self.update(self.render_3d_frame())
+        except Exception:
+            # 渲染失败不能静默：记录一次完整堆栈后继续，避免动画定时器中断拖垮整个 TUI。
+            if not self._render_error_logged:
+                self._render_error_logged = True
+                logger.exception("3D 全息帧渲染失败")
 
 
 class ConfirmScreen(ModalScreen[bool]):
@@ -424,11 +674,12 @@ class HelpScreen(ModalScreen[None]):
             yield Static(
                 "↑ / ↓        上下选择代理节点\n"
                 "Enter / 空格 切换到当前高亮节点\n"
-                "/            聚焦节点搜索框（支持名称/协议/域名过滤）\n"
+                "/            聚焦节点搜索框（支持名称/协议/域名/SNI/中转标签过滤）\n"
                 "Esc          清空搜索框并返回节点列表 / 关闭弹窗\n"
                 "p            并发测试所有节点 TCP 握手延迟\n"
                 "f            一键切换到当前延迟最低的可用节点\n"
-                "v            切换 3D 全息视图模式（超立方/星环/量子流）\n"
+                "v / V        顺时针/逆时针切换 3D 全息视角 (7种赛博模型)\n"
+                "b            手动切换 3D 极速动效 (HYPER 空间跳跃模式)\n"
                 "r            刷新运行状态与公网出口 IP\n"
                 "?            显示/关闭本帮助弹窗\n"
                 "q            退出程序",
@@ -473,20 +724,20 @@ class SingBoxTUI(App):
     #subtitle {
         text-align: center;
         color: $text-muted;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
     #holo-panel {
         height: auto;
         border: round $primary;
         background: $boost;
         padding: 0 1;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
     #status-panel {
         height: auto;
         border: round $primary;
         padding: 0 1;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
     #runtime-info {
         text-align: center;
@@ -519,26 +770,26 @@ class SingBoxTUI(App):
         height: auto;
         border: round $secondary;
         padding: 0 1;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
     #node-toolbar {
         height: auto;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
     #node-filter {
         width: 1fr;
         margin-bottom: 0;
     }
     DataTable {
-        height: 10;
-        min-height: 6;
-        max-height: 14;
+        height: 6;
+        min-height: 4;
+        max-height: 8;
     }
     #mode-section {
         height: auto;
         border: round $primary;
         padding: 0 1;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
     .section-title {
         text-style: bold;
@@ -604,6 +855,8 @@ class SingBoxTUI(App):
         ("p", "ping_nodes", "节点测速"),
         ("f", "select_fastest_node", "优选最快"),
         ("v", "cycle_3d_view", "3D视图"),
+        ("V", "prev_3d_view", "上一3D视角"),
+        ("b", "toggle_boost", "极速动效"),
         ("/", "focus_filter", "搜索节点"),
         ("?", "show_help", "帮助"),
     ]
@@ -639,21 +892,29 @@ class SingBoxTUI(App):
         self.proxy_mode = ""
         self.nodes: list[str] = []
         self.visible_nodes: list[str] = []
+        self._search_index: dict[str, str] = {}
         self._node_filter = ""
         self._busy = False
         self._pinging = False
+        self._manual_boost = False
         self._public_ip: str | None = None
         self._public_ip_at = 0.0
         self._runtime_generation = 0
         self._network_state = "ok"
         self._columns_initialized = False
 
+    @property
+    def _boost_active(self) -> bool:
+        """Whether the 3D stage should run in HYPER mode (manual or automatic)."""
+
+        return self._busy or self._pinging or self._manual_boost
+
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         with Vertical(id="main"):
             yield Static("✦ SING-BOX HOLO-COCKPIT 节点与网络中枢 ✦", id="title")
             yield Static(
-                "↑↓ 选节点 | Enter/空格 切换 | p 测速 | f 优选最快 | v 切换3D | / 搜索 | r 刷新 | ? 帮助",
+                "↑↓ 选节点 | Enter/空格 切换 | p 测速 | f 优选最快 | v/V 3D视角 | b 极速动效 | / 搜索 | ? 帮助",
                 id="subtitle",
             )
             with Vertical(id="holo-panel"):
@@ -669,12 +930,13 @@ class SingBoxTUI(App):
                 yield Static("📡 代理节点矩阵", id="node-section-title", classes="section-title")
                 with Horizontal(id="node-toolbar"):
                     yield Input(
-                        placeholder="🔍 输入名称 / 协议(tuic,vless,hy2) / 域名过滤节点… (回车跳入列表, Esc清空)",
+                        placeholder="🔍 输入名称 / 协议(tuic,vless,hy2) / 域名 / SNI / 中转标签过滤节点… (回车跳入列表, Esc清空)",
                         id="node-filter",
                     )
-                    yield Button("⚡ 节点测速 (p)", id="btn-ping-nodes", variant="primary")
-                    yield Button("🚀 优选最快 (f)", id="btn-fastest-node", variant="success")
-                    yield Button("🎲 3D视图 (v)", id="btn-3d-view", variant="default")
+                    yield Button("⚡ 测速 (p)", id="btn-ping-nodes", variant="primary")
+                    yield Button("🚀 优选 (f)", id="btn-fastest-node", variant="success")
+                    yield Button("🎲 3D视角 (v)", id="btn-3d-view", variant="default")
+                    yield Button("💥 动效 (b)", id="btn-boost-3d", variant="warning")
                 table: DataTable[Any] = DataTable(id="node-table", zebra_stripes=True)
                 table.cursor_type = "row"
                 yield table
@@ -703,11 +965,15 @@ class SingBoxTUI(App):
         self.set_interval(0.085, self._tick_animation)
 
     def _tick_animation(self) -> None:
+        # 退出阶段屏幕栈已清空，再访问 self.screen 会抛 ScreenStackError 并让整个应用以异常收场。
+        if not self.is_running or not self.screen_stack:
+            return
         # 弹窗打开时降低后台刷新干扰
         if isinstance(self.screen, ModalScreen):
             return
+        boost = self._boost_active
         for stage in self.query(HoloStage3D):
-            stage.boost = self._busy or self._pinging
+            stage.boost = boost
             stage.refresh_frame(advance=True)
 
     # ------------------------------------------------------------------
@@ -719,11 +985,17 @@ class SingBoxTUI(App):
         self.selector = None
         self.inbounds = {}
         self.node_infos = {}
+        self.node_latencies = {}
+        self._latency_tested = False
         self.health_issues = []
         self.nodes = []
         self.visible_nodes = []
+        self._search_index = {}
         self.current_node = ""
         self.proxy_mode = "unknown"
+        # 读取失败后不能残留上一次的诊断与延迟结果。
+        self._render_health_issues()
+        self._sync_holo_telemetry()
 
     def _ingest_config(self, loaded: dict[str, Any]) -> None:
         self.config = loaded
@@ -738,7 +1010,10 @@ class SingBoxTUI(App):
             self.nodes = []
             self.current_node = ""
 
-        self.node_infos = {tag: describe_outbound_node(loaded, tag) for tag in self.nodes}
+        # 只建一次出站索引，避免按节点循环时反复遍历全部出站。
+        outbound_index = index_outbounds(loaded)
+        self.node_infos = {tag: describe_outbound_node(loaded, tag, outbound_index) for tag in self.nodes}
+        self._search_index = {tag: self._build_search_text(tag, info) for tag, info in self.node_infos.items()}
         self.proxy_mode = get_proxy_mode(loaded, self.mixed_tag, self.tun_tag)
         self.health_issues = inspect_config_health(
             loaded,
@@ -749,8 +1024,22 @@ class SingBoxTUI(App):
         self._render_health_issues()
         self._sync_holo_telemetry()
 
+    @staticmethod
+    def _build_search_text(tag: str, info: NodeInfo) -> str:
+        """Precompute the lower-cased text a node is matched against when filtering.
+
+        The tag is separated by a newline so a keyword cannot match across the
+        boundary between the tag and the remaining fields.
+        """
+
+        fields = f"{info.protocol} {info.badge} {info.server} {info.server_name} {info.server_port or ''} {info.detour}"
+        return f"{tag}\n{fields}".lower()
+
     def _render_health_issues(self) -> None:
-        health_widget = self.query_one("#health-info", Static)
+        try:
+            health_widget = self.query_one("#health-info", Static)
+        except NoMatches:
+            return
         warnings = [i for i in self.health_issues if i.level in ("error", "warning")]
         if not warnings:
             infos = [i for i in self.health_issues if i.level == "info"]
@@ -787,7 +1076,7 @@ class SingBoxTUI(App):
                 ip_stack_label=stack_label,
                 node_count=len(self.nodes),
                 alert_state=self._network_state,
-                boost=self._busy or self._pinging,
+                boost=self._boost_active,
                 best_latency_ms=best_ms,
             )
 
@@ -810,13 +1099,7 @@ class SingBoxTUI(App):
     def _matches_filter(self, tag: str, keyword: str) -> bool:
         if not keyword:
             return True
-        if keyword in tag.lower():
-            return True
-        info = self.node_infos.get(tag)
-        if not info:
-            return False
-        haystack = f"{info.protocol} {info.badge} {info.server} {info.server_port or ''}".lower()
-        return keyword in haystack
+        return keyword in self._search_index.get(tag, tag.lower())
 
     def update_node_table(self, focus: bool = True) -> None:
         table = self.query_one("#node-table", DataTable)
@@ -850,7 +1133,11 @@ class SingBoxTUI(App):
                 marker = "✅" if is_current else "  "
                 info = self.node_infos.get(node, NodeInfo(tag=node))
                 latency = self.node_latencies.get(node)
-                latency_text = format_latency_badge(latency, tested=self._latency_tested)
+                latency_text = format_latency_badge(
+                    latency,
+                    tested=self._latency_tested,
+                    probeable=info.probeable,
+                )
                 table.add_row(
                     marker,
                     node,
@@ -964,7 +1251,7 @@ class SingBoxTUI(App):
         bar = "█" * filled + "░" * (8 - filled)
         return f"{memory_str} [{bar}]"
 
-    def refresh_runtime_info(self, force_ip: bool = False):
+    def refresh_runtime_info(self, force_ip: bool = False) -> Worker:
         """Capture state on the UI thread and only publish the latest refresh."""
 
         self._runtime_generation += 1
@@ -994,14 +1281,28 @@ class SingBoxTUI(App):
         cached_ip: str | None,
         cached_ip_at: float,
     ) -> None:
-        public_ip = cached_ip if cached_ip is not None else get_public_ipv4()
+        def cached_public_ip() -> str:
+            return cached_ip or ""
+
+        # 各探针彼此独立且都在等外部命令，并行采集把刷新耗时压到最慢的一项。
+        tasks: dict[str, Callable[[], str]] = {
+            "public_ip": get_public_ipv4 if cached_ip is None else cached_public_ip,
+            "system_memory": get_system_memory_usage,
+            "service_memory": lambda: get_service_memory_usage(self.service_name),
+            "tun_status": lambda: get_tun_link_status(interface_name),
+            "dns_status": lambda: get_dns_tun_status(interface_name),
+        }
+        metrics = run_parallel(tasks)
+        public_ip = metrics["public_ip"]
         public_ip_at = cached_ip_at if cached_ip is not None else time.monotonic()
-        system_memory = self._format_memory_bar(get_system_memory_usage())
-        service_memory = get_service_memory_usage(self.service_name)
-        tun_status = get_tun_link_status(interface_name)
-        dns_status = get_dns_tun_status(interface_name)
+        system_memory = self._format_memory_bar(metrics["system_memory"])
+        service_memory = metrics["service_memory"]
+        tun_status = metrics["tun_status"]
+        dns_status = metrics["dns_status"]
         runtime_text = f"🌍 出口 IPv4: {public_ip} | 🧠 系统内存: {system_memory} | ⚙️ sing-box: {service_memory}"
-        network_text = f"🔌 TUN: {tun_status} ({interface_name}) | 🛡️ DNS 走 TUN: {dns_status} | 🧬 IP 栈: {ip_stack_status}"
+        network_text = (
+            f"🔌 TUN: {tun_status} ({interface_name}) | 🛡️ DNS 走 TUN: {dns_status} | 🧬 IP 栈: {ip_stack_status}"
+        )
         # TUN 模式下链路 DOWN 是故障，DNS 未走 TUN 或 IP 栈不一致是告警
         if proxy_mode == "tun" and tun_status != "UP":
             network_state = "error"
@@ -1045,13 +1346,14 @@ class SingBoxTUI(App):
         self._network_state = network_state
 
         runtime_widget = self.query_one("#runtime-info", Static)
-        runtime_widget.update(runtime_text)
+        # 内存条使用方括号。Textual 会把普通字符串当成 Rich markup，必须按纯文本更新。
+        runtime_widget.update(Text(runtime_text))
         runtime_widget.remove_class("error", "warning")
         if runtime_state in ("error", "warning"):
             runtime_widget.add_class(runtime_state)
 
         network_widget = self.query_one("#network-info", Static)
-        network_widget.update(network_text)
+        network_widget.update(Text(network_text))
         network_widget.remove_class("error", "warning")
         if network_state in ("error", "warning"):
             network_widget.add_class(network_state)
@@ -1065,14 +1367,18 @@ class SingBoxTUI(App):
         if not self.nodes:
             self.show_status("当前没有可测速的节点", error=True)
             return
+        # 没有服务器端点的内置出站（direct/selector/block 等）不参与探测，避免误报超时。
+        endpoints = [
+            (tag, info.server, info.server_port)
+            for tag in self.nodes
+            if (info := self.node_infos.get(tag)) is not None and info.probeable
+        ]
+        if not endpoints:
+            self.show_status("当前没有带服务器端点的可测速节点", error=True)
+            return
         self._pinging = True
         self._sync_holo_telemetry()
-        self.show_status(f"⚡ 正在并发探测 {len(self.nodes)} 个节点的 TCP 握手延迟…", pending=True)
-        endpoints = [
-            (tag, self.node_infos[tag].server, self.node_infos[tag].server_port)
-            for tag in self.nodes
-            if tag in self.node_infos
-        ]
+        self.show_status(f"⚡ 正在并发探测 {len(endpoints)} 个节点的 TCP 握手延迟…", pending=True)
         self._ping_nodes_worker(endpoints, auto_select_fastest)
 
     @work(thread=True, exclusive=True, group="node-ping")
@@ -1081,9 +1387,20 @@ class SingBoxTUI(App):
         endpoints: list[tuple[str, str, int | None]],
         auto_select_fastest: bool,
     ) -> None:
-        results = measure_nodes_latency(endpoints, timeout=2.0)
+        try:
+            results = measure_nodes_latency(endpoints, timeout=2.0)
+        except Exception as error:
+            # 探测异常必须复位 _pinging，否则之后所有测速都会被“正在测速”挡住。
+            if not get_current_worker().is_cancelled:
+                self.call_from_thread(self._finish_ping_nodes_error, f"节点测速失败: {error}")
+            return
         if not get_current_worker().is_cancelled:
             self.call_from_thread(self._finish_ping_nodes, results, auto_select_fastest)
+
+    def _finish_ping_nodes_error(self, message: str) -> None:
+        self._pinging = False
+        self._sync_holo_telemetry()
+        self.show_status(message, error=True)
 
     def _finish_ping_nodes(
         self,
@@ -1124,8 +1441,22 @@ class SingBoxTUI(App):
 
     def action_cycle_3d_view(self) -> None:
         for stage in self.query(HoloStage3D):
-            mode_name = stage.cycle_mode()
-            self.show_status(f"🎲 已切换全息视图为: {mode_name}")
+            mode_name = stage.cycle_mode(reverse=False)
+            self.show_status(f"🎲 已切换全息视图为: {mode_name} ({stage.mode_index + 1}/{len(stage.MODES)})")
+
+    def action_prev_3d_view(self) -> None:
+        for stage in self.query(HoloStage3D):
+            mode_name = stage.cycle_mode(reverse=True)
+            self.show_status(f"🎲 已切换全息视图为: {mode_name} ({stage.mode_index + 1}/{len(stage.MODES)})")
+
+    def action_toggle_boost(self) -> None:
+        self._manual_boost = not self._manual_boost
+        self._sync_holo_telemetry()
+        if self._busy or self._pinging:
+            self.show_status("💥 3D 动效: 后台操作期间自动保持极速动效，手动开关将在操作完成后生效", pending=True)
+            return
+        state = "已开启 (⚡HYPER 极速动效)" if self._manual_boost else "已关闭 (🟢SYNC 常规动效)"
+        self.show_status(f"💥 3D 动效模式: {state}")
 
     # ------------------------------------------------------------------
     # 动作与事件处理
@@ -1184,6 +1515,8 @@ class SingBoxTUI(App):
             self.action_select_fastest_node()
         elif btn_id == "btn-3d-view":
             self.action_cycle_3d_view()
+        elif btn_id == "btn-boost-3d":
+            self.action_toggle_boost()
 
     def _select_node_by_index(self, idx: int) -> None:
         if not self.config:
@@ -1208,9 +1541,6 @@ class SingBoxTUI(App):
             selector["default"] = selected
 
         self._apply_config_change(mutate, f"切换节点 [{selected}]")
-
-    def get_next_ip_stack_mode(self, current_mode: str) -> str:
-        return next_ip_stack_mode(current_mode)
 
     def cycle_ip_stack(self) -> None:
         if not self.config:
@@ -1356,7 +1686,6 @@ class SingBoxTUI(App):
         self._ingest_config(save_result.config)
         self.update_node_table(focus=False)
         self.update_mode_buttons()
-        self._sync_holo_telemetry()
         self.refresh_runtime_info()
         note = format_save_note(save_result, short=True)
         self.show_status(f"{message}。{note}" if note else message, error=error)

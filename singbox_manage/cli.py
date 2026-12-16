@@ -15,6 +15,7 @@ from .config import (
     describe_outbound_node,
     find_proxy_selector,
     format_save_note,
+    index_outbounds,
     inspect_config_health,
     load_config,
 )
@@ -107,14 +108,16 @@ def run_ping_command(config_path: Path, selector_tag: str) -> int:
         return 1
 
     nodes = [str(n) for n in selector.get("outbounds", []) if isinstance(n, str)]
-    infos = [describe_outbound_node(config, tag) for tag in nodes]
-    endpoints = [(info.tag, info.server, info.server_port) for info in infos]
+    outbound_index = index_outbounds(config)
+    infos = [describe_outbound_node(config, tag, outbound_index) for tag in nodes]
+    # 没有服务器端点的内置出站（direct/selector/block 等）跳过探测，避免误报超时。
+    endpoints = [(info.tag, info.server, info.server_port) for info in infos if info.probeable]
     results = measure_nodes_latency(endpoints)
 
     current = selector.get("default", "")
     for info in infos:
         mark = "*" if info.tag == current else " "
-        badge = format_latency_badge(results.get(info.tag), tested=True)
+        badge = format_latency_badge(results.get(info.tag), tested=True, probeable=info.probeable)
         print(f"{mark} {info.tag:<16} | {info.badge:<18} | {info.endpoint:<28} | {badge}")
     return 0
 
@@ -159,17 +162,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="兼容旧参数：等同于 --ip-stack ipv4",
     )
-    parser.add_argument(
+    # 非交互操作互斥：同时给出时由 argparse 直接报错，而不是按隐含优先级静默执行。
+    action_group = parser.add_mutually_exclusive_group()
+    action_group.add_argument(
         "--ip-stack",
         choices=("ipv4", "ipv6", "dual"),
         help="切换 sing-box TUN IP 栈：ipv4=IPv4 only，ipv6=IPv6 only，dual=IPv4+IPv6",
     )
-    parser.add_argument(
+    action_group.add_argument(
         "--doctor",
         action="store_true",
         help="静态诊断配置文件健康度（检查 IP 栈一致性、冗余规则集等）",
     )
-    parser.add_argument(
+    action_group.add_argument(
         "--ping",
         action="store_true",
         help="并发测试所有代理节点的 TCP 握手延迟",
@@ -197,6 +202,8 @@ def validate_cli_request(
         return None, "--backup-keep 必须大于等于 -1"
     if not config_path.exists():
         return None, f"配置文件不存在: {config_path}"
+    if args.disable_ipv6 and (args.doctor or args.ping):
+        return None, "--disable-ipv6 不能与 --doctor 或 --ping 一起使用"
 
     ip_stack_mode = args.ip_stack
     if args.disable_ipv6:
@@ -255,7 +262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(error, file=sys.stderr)
         return 1
 
-    if getattr(args, "doctor", False):
+    if args.doctor:
         return run_doctor_command(
             config_path=config_path,
             selector_tag=args.selector_tag,
@@ -263,7 +270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tun_tag=args.tun_tag,
         )
 
-    if getattr(args, "ping", False):
+    if args.ping:
         return run_ping_command(config_path=config_path, selector_tag=args.selector_tag)
 
     if ip_stack_mode:

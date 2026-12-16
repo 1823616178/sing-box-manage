@@ -57,6 +57,16 @@ class NodeInfo:
         return self.server
 
     @property
+    def probeable(self) -> bool:
+        """Whether a TCP handshake latency probe makes sense for this node.
+
+        Built-in outbounds (``direct``/``selector``/``block`` ...) have no server
+        endpoint, so probing them would always report a meaningless timeout.
+        """
+
+        return bool(self.server) and self.server_port is not None and 0 < self.server_port <= 65535
+
+    @property
     def badge(self) -> str:
         proto = self.protocol.upper()
         extras: list[str] = []
@@ -66,6 +76,8 @@ class NodeInfo:
             extras.append(self.congestion_control)
         if self.tls_enabled:
             extras.append("tls")
+        if self.detour:
+            extras.append(f"via:{self.detour}")
         if extras:
             return f"{proto} · {'+'.join(extras)}"
         return proto
@@ -174,10 +186,9 @@ def _staged_json_write(data: dict[str, Any], path: Path) -> Iterator[Path]:
             json.dump(data, temporary, indent=2, ensure_ascii=False)
             temporary.write("\n")
             temporary.flush()
+            # 先恢复属主与权限，再做唯一一次 fsync，让数据与元数据一并落盘。
+            preserve_file_metadata(staged, existing_stat)
             os.fsync(temporary.fileno())
-        assert staged is not None
-        preserve_file_metadata(staged, existing_stat)
-        fsync_file(staged)
         yield staged
     finally:
         if staged is not None and staged.exists():
@@ -222,10 +233,19 @@ def index_outbounds(config: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
     return outbounds
 
 
-def describe_outbound_node(config: dict[str, Any] | None, node_tag: str) -> NodeInfo:
-    """Extract rich protocol, endpoint and transport details for a node tag."""
+def describe_outbound_node(
+    config: dict[str, Any] | None,
+    node_tag: str,
+    outbound_index: dict[str, dict[str, Any]] | None = None,
+) -> NodeInfo:
+    """Extract rich protocol, endpoint and transport details for a node tag.
 
-    outbound = index_outbounds(config).get(node_tag)
+    ``outbound_index`` lets callers reuse one ``index_outbounds()`` result, so
+    looping over nodes no longer rebuilds the whole index for every tag.
+    """
+
+    index = index_outbounds(config) if outbound_index is None else outbound_index
+    outbound = index.get(node_tag)
     if not isinstance(outbound, dict):
         return NodeInfo(tag=node_tag)
 
@@ -293,9 +313,7 @@ def inspect_config_health(
 
     selector = find_proxy_selector(config, selector_tag)
     if not selector:
-        issues.append(
-            ConfigHealthIssue("error", "missing_selector", f"未找到 tag={selector_tag} 的 selector 出站")
-        )
+        issues.append(ConfigHealthIssue("error", "missing_selector", f"未找到 tag={selector_tag} 的 selector 出站"))
     else:
         candidates = [str(x) for x in selector.get("outbounds", []) if isinstance(x, str)]
         default_node = selector.get("default")
@@ -359,14 +377,16 @@ def inspect_config_health(
     if isinstance(route, dict):
         rule_sets = route.get("rule_set", [])
         if isinstance(rule_sets, list) and rule_sets:
-            used_rs = _collect_referenced_rule_sets(
-                (route.get("rules") if isinstance(route.get("rules"), list) else [])
-                + (dns.get("rules") if isinstance(dns, dict) and isinstance(dns.get("rules"), list) else [])
-            )
+            route_rules = route.get("rules")
+            dns_rules = dns.get("rules") if isinstance(dns, dict) else None
+            all_rules: list[Any] = []
+            if isinstance(route_rules, list):
+                all_rules.extend(route_rules)
+            if isinstance(dns_rules, list):
+                all_rules.extend(dns_rules)
+            used_rs = _collect_referenced_rule_sets(all_rules)
             defined_tags = [
-                str(rs.get("tag"))
-                for rs in rule_sets
-                if isinstance(rs, dict) and isinstance(rs.get("tag"), str)
+                str(rs.get("tag")) for rs in rule_sets if isinstance(rs, dict) and isinstance(rs.get("tag"), str)
             ]
             unused_tags = [tag for tag in defined_tags if tag not in used_rs]
             if unused_tags:
@@ -439,29 +459,19 @@ def dump_json_atomic(data: dict[str, Any], config_path: Path, validate: bool) ->
 
 @contextmanager
 def locked_paths(paths: Sequence[Path]) -> Iterator[None]:
-    """Lock multiple paths in stable order to avoid updater deadlocks."""
+    """Lock multiple paths in stable order to avoid updater deadlocks.
+
+    ``flock`` locks are released by the kernel when the descriptor is closed,
+    so closing the files on exit is enough and no explicit unlock is needed.
+    """
 
     unique_paths = sorted({resolve_config_path(path) for path in paths})
     with ExitStack() as stack:
-        lock_files = []
         for path in unique_paths:
             lock_path = path.with_name(f"{path.name}.lock")
             lock_path.parent.mkdir(parents=True, exist_ok=True)
             lock_file = stack.enter_context(open(lock_path, "a+", encoding="utf-8"))
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            lock_files.append(lock_file)
-        try:
-            yield
-        finally:
-            for lock_file in reversed(lock_files):
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-
-
-@contextmanager
-def locked_config(config_path: Path) -> Iterator[None]:
-    """Lock a configuration path for a complete read-modify-write cycle."""
-
-    with locked_paths([config_path]):
         yield
 
 
@@ -485,16 +495,20 @@ def backup_config(config_path: Path) -> Path | None:
 
 
 def cleanup_backups(config_path: Path, keep: int) -> list[Path]:
+    """Keep the newest ``keep`` backups; a negative ``keep`` disables cleanup.
+
+    Backup names end in a zero-padded timestamp (``%Y%m%d-%H%M%S-%f``), so sorting
+    by name equals sorting by time. That avoids a ``stat()`` per backup, which
+    could raise if another instance removes a backup concurrently and would
+    otherwise turn an already-saved configuration into a reported failure.
+    """
+
     config_path = resolve_config_path(config_path)
     if keep < 0:
         return []
 
-    backups = sorted(
-        config_path.parent.glob(f"{config_path.name}.bak-*"),
-        key=lambda path: (path.stat().st_mtime, path.name),
-        reverse=True,
-    )
-    removed = []
+    backups = sorted(config_path.parent.glob(f"{config_path.name}.bak-*"), reverse=True)
+    removed: list[Path] = []
     for backup in backups[keep:]:
         try:
             backup.unlink()
@@ -509,14 +523,18 @@ def save_config(
     mutate: Callable[[dict[str, Any]], None],
     validate: bool = True,
     backup_keep: int = DEFAULT_BACKUP_KEEP,
+    *,
+    extra_lock_paths: Sequence[Path] = (),
 ) -> SaveResult:
     """在文件锁内重新读取配置、应用 mutate 后原子写回。
 
     整个读-改-写窗口都在锁内完成，遵循相同锁协议的多个实例不会互相覆盖。
+    ``extra_lock_paths`` 用于把 mutate 期间会一并读写的附属文件（例如状态文件）
+    纳入同一组锁，避免与其它实例交错。
     返回的 SaveResult.config 是写回磁盘的最新配置。
     """
     config_path = resolve_config_path(config_path)
-    with locked_config(config_path):
+    with locked_paths([config_path, *extra_lock_paths]):
         data = load_config(config_path)
         validate_config_structure(data)
         previous_config = deepcopy(data)
